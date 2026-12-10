@@ -25,9 +25,10 @@ import (
 func CreateAuthMiddleware(hooks []auth.Hook, logger *logmon.Monitor) chain.Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r, credentials := uiSessionAuthRequests(r)
 			for _, h := range hooks {
 				id := &auth.Identity{}
-				d, err := h.Auth(r, id)
+				d, err := h.Auth(credentials, id)
 				if err != nil {
 					logger.Errorf("auth.%s failed on %s %s: %v", h.Name(), r.Method, r.URL.Path, err)
 					swaputil.SendResponse(w, r, http.StatusInternalServerError, "internal error: auth check failed")
@@ -37,7 +38,7 @@ func CreateAuthMiddleware(hooks []auth.Hook, logger *logmon.Monitor) chain.Middl
 					logger.Debugf("auth.%s: %s %s %s", h.Name(), d, r.Method, r.URL.Path)
 					continue
 				}
-				logger.Debugf("auth.%s: allow %s %s (credential: %s, grants: %s)", h.Name(), r.Method, r.URL.Path, id.Credential(), id.Grants())
+				logger.Debugf("auth.%s: allow %s %s (credential: %s, subject: %q, grants: %s)", h.Name(), r.Method, r.URL.Path, id.Credential(), id.Subject(), id.Grants())
 				if id.Credential() == auth.CredentialBasic && isCrossSiteBasicAuth(r) {
 					swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: cross-site request with browser credentials")
 					return
@@ -47,7 +48,13 @@ func CreateAuthMiddleware(hooks []auth.Hook, logger *logmon.Monitor) chain.Middl
 			}
 
 			logger.Infof("unauthorized: %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
-			w.Header().Set("WWW-Authenticate", `Basic realm="llama-swap"`)
+			challenge := `Basic realm="llama-swap"`
+			if r.Header.Get(uiRequestHeader) == "1" || r.URL.Path == uiSessionPath ||
+				r.Header.Get("Sec-Fetch-Mode") != "" ||
+				(r.Header.Get("Origin") != "" && swaputil.IsWebSocketUpgrade(r)) {
+				challenge = `Bearer realm="llama-swap"`
+			}
+			w.Header().Set("WWW-Authenticate", challenge)
 			swaputil.SendResponse(w, r, http.StatusUnauthorized, "unauthorized: invalid or missing API key")
 		})
 	}
