@@ -114,6 +114,87 @@ func serve(p *proxyServer, method, path string) *httptest.ResponseRecorder {
 	return rec
 }
 
+func TestProxy_RewriteHost(t *testing.T) {
+	hosts := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hosts <- r.Host
+	}))
+	defer upstream.Close()
+	upstreamURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name    string
+		rewrite bool
+		wake    bool
+	}{
+		{"original", false, false},
+		{"rewritten", true, false},
+		{"original after wake", false, true},
+		{"rewritten after wake", true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			oldRewrite := *flagRewriteHost
+			*flagRewriteHost = tt.rewrite
+			t.Cleanup(func() { *flagRewriteHost = oldRewrite })
+			p := newTestProxy(t, false)
+			p.upstreamProxy = newProxyServer(upstreamURL).upstreamProxy
+			if !tt.wake {
+				p.setStatus(ready)
+			}
+			t.Cleanup(func() { p.setStatus(ready) })
+
+			req := httptest.NewRequest(http.MethodGet, "http://client.example/v1/models", nil)
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				p.ServeHTTP(rec, req)
+				close(done)
+			}()
+			if tt.wake {
+				deadline := time.After(3 * time.Second)
+				for !p.wakePending() {
+					select {
+					case <-done:
+						t.Fatal("request completed before wake")
+					case <-deadline:
+						t.Fatal("wake did not start")
+					case <-time.After(5 * time.Millisecond):
+					}
+				}
+				select {
+				case <-done:
+					t.Fatal("request was not held while upstream was unavailable")
+				default:
+				}
+				p.setStatus(ready)
+			}
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("request was not forwarded")
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("got status %d", rec.Code)
+			}
+			want := "client.example"
+			if tt.rewrite {
+				want = upstreamURL.Host
+			}
+			select {
+			case got := <-hosts:
+				if got != want {
+					t.Fatalf("upstream Host = %q, want %q", got, want)
+				}
+			default:
+				t.Fatal("upstream received no request")
+			}
+		})
+	}
+}
+
 func TestProxy_RequireConfirmRootShowsConfirmPage(t *testing.T) {
 	p := newTestProxy(t, true)
 	for _, path := range []string{"/", "/ui/"} {

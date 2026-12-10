@@ -37,6 +37,7 @@ go build -o wol-proxy ./cmd/wol-proxy
 | `-listen` | `:8080` | where wol-proxy listens |
 | `-timeout` | `60` | seconds a request waits for the server before failing with `408`; also the timeout for a wake command |
 | `-api-key` | none | key for llama-swap's `apiKeys`; also read from `LLAMA_SWAP_API_KEY` |
+| `-rewrite-host` | off | use the upstream URL's host in forwarded requests; also settable with `LLAMA_SWAP_REWRITE_HOST` |
 | `-require-confirm` | off | ask before waking (below) |
 | `-log` | `info` | `debug`, `info`, `warn` or `error` |
 
@@ -63,6 +64,7 @@ plugins) would otherwise keep waking the machine.
 
 ## What goes wrong
 
+- **Upstream reverse proxy returns `404`.** If it routes by hostname and expects the upstream URL's host, use `-rewrite-host` or `LLAMA_SWAP_REWRITE_HOST=true`. The flag overrides the environment variable.
 - **Server never wakes.** Wake-on-LAN must be enabled in the BIOS and on the
   network card. The packet is a UDP broadcast, so wol-proxy must be on the same
   network segment; it will not cross a router.

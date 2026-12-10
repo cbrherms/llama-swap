@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,12 +43,28 @@ var (
 	flagLog         = flag.String("log", "info", "log level (debug, info, warn, error)")
 	flagTimeout     = flag.Int("timeout", 60, "seconds allowed for the wake command and, separately, for requests to wait for the upstream")
 	flagAPIKey      = flag.String("api-key", "", "API key sent as Bearer token to the upstream SSE endpoint (falls back to LLAMA_SWAP_API_KEY env var)")
+	flagRewriteHost = flag.Bool("rewrite-host", false, "set outgoing Host to the upstream URL host (falls back to LLAMA_SWAP_REWRITE_HOST env var)")
 
 	flagRequireConfirm = flag.Bool("require-confirm", false, "do not wake the upstream automatically; the root page asks for confirmation first and other requests return an error")
 )
 
 func main() {
 	flag.Parse()
+
+	rewriteHostSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "rewrite-host" {
+			rewriteHostSet = true
+		}
+	})
+	if value, ok := os.LookupEnv("LLAMA_SWAP_REWRITE_HOST"); ok && !rewriteHostSet {
+		var err error
+		*flagRewriteHost, err = strconv.ParseBool(value)
+		if err != nil {
+			slog.Error("invalid LLAMA_SWAP_REWRITE_HOST; expected a boolean")
+			return
+		}
+	}
 
 	switch *flagLog {
 	case "debug":
@@ -154,11 +171,19 @@ type proxyServer struct {
 }
 
 func newProxyServer(url *url.URL) *proxyServer {
-	return &proxyServer{
+	proxy := &proxyServer{
 		upstreamProxy: httputil.NewSingleHostReverseProxy(url),
 		status:        notready,
 		failCount:     0,
 	}
+	if *flagRewriteHost {
+		director := proxy.upstreamProxy.Director
+		proxy.upstreamProxy.Director = func(r *http.Request) {
+			director(r)
+			r.Host = url.Host
+		}
+	}
+	return proxy
 }
 
 // newProxy creates a proxy and starts the goroutines that watch the upstream
