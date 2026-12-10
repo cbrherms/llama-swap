@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -13,13 +18,94 @@ import (
 // monitors, so tests fully control its status
 func newTestProxy(t *testing.T, requireConfirm bool) *proxyServer {
 	t.Helper()
-	oldConfirm, oldMac := *flagRequireConfirm, *flagMac
+	oldConfirm, oldMac, oldCommand := *flagRequireConfirm, *flagMac, *flagWakeCommand
 	*flagRequireConfirm = requireConfirm
 	*flagMac = "" // sending the magic packet fails harmlessly
-	t.Cleanup(func() { *flagRequireConfirm, *flagMac = oldConfirm, oldMac })
+	*flagWakeCommand = ""
+	t.Cleanup(func() { *flagRequireConfirm, *flagMac, *flagWakeCommand = oldConfirm, oldMac, oldCommand })
 
 	u, _ := url.Parse("http://127.0.0.1:1")
 	return newProxyServer(u)
+}
+
+func TestProxy_WakeConfig(t *testing.T) {
+	tests := []struct {
+		mac, command string
+		valid        bool
+	}{
+		{"", "", false},
+		{"bad", "", false},
+		{"BA:DC:0F:FE:E0:00", "", true},
+		{"", "some command", true},
+		{"BA:DC:0F:FE:E0:00", "some command", false},
+	}
+	for _, tt := range tests {
+		if err := validateWakeConfig(tt.mac, tt.command); (err == nil) != tt.valid {
+			t.Errorf("mac %q, command configured %t: got error %v", tt.mac, tt.command != "", err)
+		}
+	}
+}
+
+func TestProxy_WakeCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("wake commands require a POSIX shell")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "wake.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf woke > \"$WAKE_MARKER\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WAKE_SCRIPT", script)
+	tests := []struct {
+		name, method, path string
+		confirm            bool
+		want               int
+	}{
+		{"automatic", "GET", "/", false, http.StatusOK},
+		{"confirmed", "POST", wakePath, true, http.StatusSeeOther},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newTestProxy(t, tt.confirm)
+			marker := filepath.Join(t.TempDir(), "woke")
+			t.Setenv("WAKE_MARKER", marker)
+			*flagWakeCommand = `"$WAKE_SCRIPT" && :`
+			rec := serve(p, tt.method, tt.path)
+			data, err := os.ReadFile(marker)
+			if rec.Code != tt.want || err != nil || string(data) != "woke" || !p.wakePending() {
+				t.Fatalf("status %d, marker %q, error %v, pending %t", rec.Code, data, err, p.wakePending())
+			}
+
+			var logs bytes.Buffer
+			oldLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(oldLogger) })
+			p = newTestProxy(t, tt.confirm)
+			*flagWakeCommand = "echo secret-stdout; echo secret-stderr >&2; exit 42 # secret-command"
+			rec = serve(p, tt.method, tt.path)
+			if rec.Code != http.StatusBadGateway || p.wakePending() || !strings.Contains(logs.String(), "exitCode=42") {
+				t.Fatalf("status %d, pending %t, logs %q", rec.Code, p.wakePending(), logs.String())
+			}
+			if strings.Contains(logs.String(), "secret-") || strings.Contains(rec.Body.String(), "secret-") {
+				t.Fatal("command or its output was exposed")
+			}
+		})
+	}
+}
+
+func TestProxy_WakeCommandTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("wake commands require a POSIX shell")
+	}
+	p := newTestProxy(t, true)
+	oldTimeout := *flagTimeout
+	*flagTimeout = 1
+	t.Cleanup(func() { *flagTimeout = oldTimeout })
+	*flagWakeCommand = "exec sleep 5"
+	rec := serve(p, "POST", wakePath)
+	if rec.Code != http.StatusBadGateway || p.wakePending() {
+		t.Fatalf("status %d, pending %t", rec.Code, p.wakePending())
+	}
 }
 
 func serve(p *proxyServer, method, path string) *httptest.ResponseRecorder {

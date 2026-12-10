@@ -1,8 +1,8 @@
 # wol-proxy
 
-wol-proxy automatically wakes up a suspended llama-swap server using Wake-on-LAN when requests are received.
+wol-proxy automatically wakes up a suspended llama-swap server using Wake-on-LAN or a custom command when requests are received.
 
-When a request arrives and llama-swap is unavailable, wol-proxy sends a WOL packet and holds the request until the server becomes available. If the server doesn't respond within the timeout period (default: 60 seconds), the request is dropped.
+When a request arrives and llama-swap is unavailable, wol-proxy sends a WOL packet or runs a wake command and holds the request until the server becomes available. If the server doesn't respond within the timeout period (default: 60 seconds), the request is dropped.
 
 This utility helps conserve energy by allowing GPU-heavy servers to remain suspended when idle, as they can consume hundreds of watts even when not actively processing requests.
 
@@ -15,11 +15,14 @@ go build -o wol-proxy ./cmd/wol-proxy
 
 ## Usage
 
-wol-proxy runs on an always-on machine on the same LAN as the llama-swap server. Point clients at wol-proxy instead of llama-swap.
+wol-proxy runs on an always-on machine that can reach the llama-swap server (and on the same LAN if using Wake-on-LAN). Point clients at wol-proxy instead of llama-swap.
 
 ```shell
 # minimal
 $ ./wol-proxy -mac BA:DC:0F:FE:E0:00 -upstream http://192.168.1.13:8080
+
+# alternatively, run an executable script or shell command
+$ ./wol-proxy -wake-command '/path/to/wake-server.sh' -upstream http://192.168.1.13:8080
 
 # everything
 $ ./wol-proxy -mac BA:DC:0F:FE:E0:00 -upstream http://192.168.1.13:8080 \
@@ -40,16 +43,28 @@ $ ./wol-proxy -mac BA:DC:0F:FE:E0:00 -upstream http://192.168.1.13:8080 \
 
 - wol-proxy keeps an SSE connection open to the upstream's `/api/events`. While it is connected the upstream is "ready". If it fails or closes, the upstream is "not ready" and wol-proxy retries with a growing delay (up to 10 seconds).
 - Every 10 seconds it also requests the upstream's `/wol-health`. If that gets no response within 5 seconds (for example the machine suspended without closing the connection), the upstream is marked not ready.
-- A request that arrives while the upstream is not ready sends a Wake-on-LAN packet (UDP broadcast to port 9) and waits for the upstream to become ready. Requests to `/api/events` do not wake the server.
+- A request that arrives while the upstream is not ready sends a Wake-on-LAN packet (UDP broadcast to port 9) or runs the configured wake command and waits for the upstream to become ready. Requests to `/api/events` do not wake the server.
 - If `llama-swap` uses `apiKeys`, pass `-api-key` (or `LLAMA_SWAP_API_KEY`), otherwise wol-proxy cannot read `/api/events` and never sees the upstream as ready.
 - Wake-on-LAN must be enabled on the server's network card (and BIOS), and the packet is a LAN broadcast, so wol-proxy has to be on the same network segment as the server.
+
+Specify exactly one of `-mac` and `-wake-command`. The command runs via
+`sh -c` with wol-proxy's permissions and environment; an executable script can
+be used as the command. A POSIX shell must be available on `PATH`. The command
+may run more than once if multiple requests arrive before the upstream is
+ready, so it should be safe to repeat. It must exit successfully within
+`-timeout` seconds; after it succeeds, API requests can wait up to another
+`-timeout` seconds for the upstream. A command that fails to start, exits
+nonzero, or times out produces a `502 Bad Gateway`. The command and its output
+are not logged or returned to the client. On timeout, the shell is stopped, but
+its child processes may continue running. Avoid putting secrets in the command
+line, which may be visible to other users through process listings.
 
 ## Require confirmation
 
 By default any request wakes the server. With `-require-confirm`, nothing is sent until the user agrees:
 
-- Browser requests to `/` and `/ui/` show a page with a "Start server" button. Pressing it sends the WoL packet and shows the loading page until the server is ready.
-- All other requests (e.g. API calls) fail immediately with `503 Service Unavailable` and no WoL packet is sent.
+- Browser requests to `/` and `/ui/` show a page with a "Start server" button. Pressing it sends the WoL packet or runs the wake command and shows the loading page until the server is ready.
+- All other requests (e.g. API calls) fail immediately with `503 Service Unavailable` and no WoL packet is sent or wake command run.
 
 ## Loading page
 

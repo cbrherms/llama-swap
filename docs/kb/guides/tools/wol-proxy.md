@@ -1,18 +1,19 @@
 ---
 title: Wake a suspended llama-swap server with wol-proxy
-summary: wol-proxy sits in front of llama-swap, sends a Wake-on-LAN packet when a request arrives and the server is asleep, and holds the request until the server is back.
+summary: wol-proxy sits in front of llama-swap, sends a Wake-on-LAN packet or runs a command when a request arrives and the server is asleep, and holds the request until the server is back.
 category: guides
 tags: [wol-proxy, wake-on-lan, wol, suspend, power, energy, tools]
-updated: 2026-10-23
+updated: 2026-12-10
 ---
 
 # Wake a suspended llama-swap server with wol-proxy
 
 GPU machines can draw hundreds of watts while idle. `wol-proxy` lets you
 suspend the llama-swap machine and still use it: clients talk to wol-proxy,
-which runs on an always-on machine on the same LAN. When a request arrives and
-llama-swap is not reachable, wol-proxy sends a Wake-on-LAN packet and holds the
-request until llama-swap is up, then forwards it.
+which runs on an always-on machine that can reach the llama-swap server (and on
+the same LAN if using Wake-on-LAN). When a request arrives and llama-swap is not
+reachable, wol-proxy sends a Wake-on-LAN packet or runs a wake command and holds
+the request until llama-swap is up, then forwards it.
 
 Build it from the repository root:
 
@@ -24,17 +25,25 @@ go build -o wol-proxy ./cmd/wol-proxy
 
 ```bash
 ./wol-proxy -mac BA:DC:0F:FE:E0:00 -upstream http://192.168.1.13:8080
+# Or use an executable script or shell command instead of -mac:
+./wol-proxy -wake-command '/path/to/wake-server.sh' -upstream http://192.168.1.13:8080
 ```
 
 | flag | default | meaning |
 | --- | --- | --- |
-| `-mac` | required | MAC address of the llama-swap machine |
+| `-mac` | none | MAC address of the llama-swap machine; use instead of `-wake-command` |
+| `-wake-command` | none | command to wake the server; use instead of `-mac` |
 | `-upstream` | required | llama-swap URL |
 | `-listen` | `:8080` | where wol-proxy listens |
-| `-timeout` | `60` | seconds a request waits for the server before failing with `408` |
+| `-timeout` | `60` | seconds a request waits for the server before failing with `408`; also the timeout for a wake command |
 | `-api-key` | none | key for llama-swap's `apiKeys`; also read from `LLAMA_SWAP_API_KEY` |
 | `-require-confirm` | off | ask before waking (below) |
 | `-log` | `info` | `debug`, `info`, `warn` or `error` |
+
+Specify exactly one of `-mac` or `-wake-command`. The command runs through
+`sh -c` with wol-proxy's permissions and environment; it can run repeatedly
+while the server is down. Its command line may be visible in process listings,
+so avoid putting secrets there. Neither the command nor its output is logged.
 
 ## How it knows the server is up
 
@@ -57,6 +66,9 @@ plugins) would otherwise keep waking the machine.
 - **Server never wakes.** Wake-on-LAN must be enabled in the BIOS and on the
   network card. The packet is a UDP broadcast, so wol-proxy must be on the same
   network segment; it will not cross a router.
+- **Wake command returns `502`.** The command could not start, exited nonzero,
+  or exceeded `-timeout`. Check that `sh` is on `PATH` and the script is
+  executable; inspect the command separately because its output is discarded.
 - **Always "not ready", requests time out (`408`).** If llama-swap sets
   `apiKeys`, pass `-api-key`. Without it wol-proxy cannot read `/api/events`.
 - **Request fails after `-timeout`.** The machine took longer than the timeout to

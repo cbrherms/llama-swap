@@ -14,6 +14,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"sync"
@@ -34,12 +35,13 @@ const wakePath = "/wol-wake"
 const maxTrackedWake = 10 * time.Minute
 
 var (
-	flagMac      = flag.String("mac", "", "mac address to send WoL packet to")
-	flagUpstream = flag.String("upstream", "", "upstream proxy address to send requests to")
-	flagListen   = flag.String("listen", ":8080", "listen address to listen on")
-	flagLog      = flag.String("log", "info", "log level (debug, info, warn, error)")
-	flagTimeout  = flag.Int("timeout", 60, "seconds requests wait for upstream response before failing")
-	flagAPIKey   = flag.String("api-key", "", "API key sent as Bearer token to the upstream SSE endpoint (falls back to LLAMA_SWAP_API_KEY env var)")
+	flagMac         = flag.String("mac", "", "mac address to send WoL packet to")
+	flagWakeCommand = flag.String("wake-command", "", "shell command to wake the upstream instead of sending a WoL packet")
+	flagUpstream    = flag.String("upstream", "", "upstream proxy address to send requests to")
+	flagListen      = flag.String("listen", ":8080", "listen address to listen on")
+	flagLog         = flag.String("log", "info", "log level (debug, info, warn, error)")
+	flagTimeout     = flag.Int("timeout", 60, "seconds allowed for the wake command and, separately, for requests to wait for the upstream")
+	flagAPIKey      = flag.String("api-key", "", "API key sent as Bearer token to the upstream SSE endpoint (falls back to LLAMA_SWAP_API_KEY env var)")
 
 	flagRequireConfirm = flag.Bool("require-confirm", false, "do not wake the upstream automatically; the root page asks for confirmation first and other requests return an error")
 )
@@ -67,8 +69,8 @@ func main() {
 		return
 	}
 
-	if *flagMac == "" {
-		slog.Error("mac address is required")
+	if err := validateWakeConfig(*flagMac, *flagWakeCommand); err != nil {
+		slog.Error("invalid wake configuration", "error", err)
 		return
 	}
 
@@ -79,12 +81,6 @@ func main() {
 
 	var upstreamURL *url.URL
 	var err error
-	// validate mac address
-	if _, err = net.ParseMAC(*flagMac); err != nil {
-		slog.Error("invalid mac address", "error", err)
-		return
-	}
-
 	if *flagUpstream == "" {
 		slog.Error("upstream proxy address is required")
 		return
@@ -119,6 +115,18 @@ func main() {
 	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt)
 	<-ctx.Done()
 	server.Close()
+}
+
+func validateWakeConfig(mac, command string) error {
+	if (mac == "") == (command == "") {
+		return errors.New("specify exactly one of -mac or -wake-command")
+	}
+	if mac != "" {
+		if _, err := net.ParseMAC(mac); err != nil {
+			return fmt.Errorf("invalid mac address: %w", err)
+		}
+	}
+	return nil
 }
 
 type upstreamStatus string
@@ -331,10 +339,10 @@ func (p *proxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		slog.Info("upstream not ready, sending magic packet", "req", path, "from", r.RemoteAddr)
-		p.beginWake()
-		if err := sendMagicPacket(*flagMac); err != nil {
-			slog.Warn("failed to send magic WoL packet", "error", err)
+		slog.Info("upstream not ready, waking upstream", "req", path, "from", r.RemoteAddr)
+		if !p.wake() {
+			http.Error(w, "wake command failed", http.StatusBadGateway)
+			return
 		}
 
 		// For root or UI path requests, return loading page with status polling
@@ -368,7 +376,7 @@ func (p *proxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.upstreamProxy.ServeHTTP(w, r)
 }
 
-// handleWake sends the WoL packet after the user confirmed on the confirmation
+// handleWake wakes the upstream after the user confirmed on the confirmation
 // page. It redirects to a GET page so the browser never has to re-submit the
 // form when the loading page reloads itself.
 func (p *proxyServer) handleWake(w http.ResponseWriter, r *http.Request) {
@@ -377,13 +385,41 @@ func (p *proxyServer) handleWake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slog.Info("start confirmed, sending magic packet", "from", r.RemoteAddr)
-	p.beginWake()
-	if err := sendMagicPacket(*flagMac); err != nil {
-		slog.Warn("failed to send magic WoL packet", "error", err)
+	slog.Info("start confirmed, waking upstream", "from", r.RemoteAddr)
+	if !p.wake() {
+		http.Error(w, "wake command failed", http.StatusBadGateway)
+		return
 	}
 
 	http.Redirect(w, r, wakePath, http.StatusSeeOther)
+}
+
+func (p *proxyServer) wake() bool {
+	if *flagWakeCommand == "" {
+		p.beginWake()
+		if err := sendMagicPacket(*flagMac); err != nil {
+			slog.Warn("failed to send magic WoL packet", "error", err)
+		}
+		return true
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*flagTimeout)*time.Second)
+	defer cancel()
+	err := exec.CommandContext(ctx, "sh", "-c", *flagWakeCommand).Run()
+	if err != nil {
+		var exitErr *exec.ExitError
+		switch {
+		case ctx.Err() != nil:
+			slog.Error("wake command timed out")
+		case errors.As(err, &exitErr):
+			slog.Error("wake command failed", "exitCode", exitErr.ExitCode())
+		default:
+			slog.Error("could not start wake command")
+		}
+		return false
+	}
+	p.beginWake()
+	return true
 }
 
 // handleWakeProgress shows the loading page while a confirmed wake is pending.
